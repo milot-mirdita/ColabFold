@@ -47,6 +47,11 @@ class AF3Backend:
         self._random_seed = opts.random_seed
         self._use_templates = use_templates
         self._max_template_hits = opts.max_template_hits
+        from colabfold.alphafold3.tokamax_shim import install as install_shim
+
+        # before alphafold3 imports tokamax, so it can run without it
+        logger.info("attention and gated linear units run on "
+                    + install_shim(force=self._opt(opts, "use_fast_kernels")))
         self._warn_about_ignored(opts)
         samples = self._opt(opts, "num_diffusion_samples")
         logger.info(f"{self.model_type}: {opts.num_seeds} seed(s) x {samples} diffusion "
@@ -122,10 +127,6 @@ class AF3Backend:
             return
         from colabfold.alphafold3.models import load_model
 
-        if self._opt(opts, "use_fast_kernels"):
-            from colabfold.alphafold3.attention import install
-
-            install()
         model_dir = opts.opt("model_dir")
         self.model_runner = load_model(
             self.model_type,

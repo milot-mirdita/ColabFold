@@ -1,11 +1,9 @@
 """
-Run alphafold3's attention on ColabFold's fused kernels instead of tokamax.
+alphafold3's attention, computed by ColabFold's kernels.
 
-alphafold3 calls one function for every attention
-(``alphafold3.model.components.attention.dot_product_attention``) with q/k/v as
-(..., seq, heads, dim); ColabFold's kernels are heads-major [batch, heads, seq, dim].
-:func:`install` swaps the two, so the AF3 graph runs on tri_flash on Ampere and on the
-prebuilt sm_70/sm_75 kernels below it.
+alphafold3 hands q/k/v as (..., seq, heads, dim) with bias (..., heads, q, k);
+ColabFold's kernels are heads-major [batch, heads, seq, dim]. Reached through
+:mod:`colabfold.alphafold3.tokamax_shim`.
 """
 import logging
 
@@ -83,36 +81,17 @@ def colabfold_attention(q, k, v, *, mask=None, bias=None, implementation=None, s
     return jnp.reshape(out, lead + (queries, heads, dim))
 
 
-def install(fallback=True) -> bool:
-    """Point alphafold3's attention at ColabFold's kernels. True if it took."""
+def can_run_here() -> bool:
+    """tri_flash needs Ampere or newer; below that alphafold3 keeps its own path.
+
+    The pre-Ampere win would come from the sm_70/75 CUDA kernels instead, which take
+    float16 and a -1e4 mask rather than bfloat16 and -1e9, so they are not wired here.
+    """
     try:
-        from alphafold3.model.components import attention as af3_attention
-    except ModuleNotFoundError:
-        return False
+        import jax
 
-    original = getattr(af3_attention, "_colabfold_original", af3_attention.dot_product_attention)
-
-    def dot_product_attention(q, k, v, *, mask=None, bias=None, implementation=None, scale=None):
-        try:
-            out = colabfold_attention(q, k, v, mask=mask, bias=bias, scale=scale)
-            if out is not None:
-                return out
-        except Exception as e:
-            if not fallback:
-                raise
-            logger.warning(f"colabfold kernels declined this attention, using alphafold3's: {e}")
-        return original(q, k, v, mask=mask, bias=bias, implementation=implementation, scale=scale)
-
-    af3_attention._colabfold_original = original
-    af3_attention.dot_product_attention = dot_product_attention
-    logger.info("alphafold3 attention is running on ColabFold's fused kernels")
-    return True
-
-
-def uninstall() -> None:
-    from alphafold3.model.components import attention as af3_attention
-
-    original = getattr(af3_attention, "_colabfold_original", None)
-    if original is not None:
-        af3_attention.dot_product_attention = original
-        del af3_attention._colabfold_original
+        cc = str(jax.devices()[0].compute_capability)
+        cc = int(round(float(cc) * 10)) if "." in cc else int(cc)
+    except Exception:
+        return True
+    return cc >= 80
