@@ -353,7 +353,8 @@ def test_af3_names_the_options_it_cannot_honour(caplog):
     with caplog.at_level("WARNING"):
         backend.configure(opts, max_len=100, max_num=1, num_queries=1,
                           msa_mode="mmseqs2_uniref_env", is_complex=False, use_templates=False)
-    assert "--amber" in caplog.text and "--rank-by" in caplog.text
+    assert "--amber" in caplog.text
+    assert "--rank-by" not in caplog.text, "ranking is honoured now"
 
     caplog.clear()
     with caplog.at_level("WARNING"):
@@ -399,3 +400,99 @@ def test_templates_reach_the_featurised_batch():
         return int(np.sum(example["template_aatype"] > 0))
 
     assert non_gap(None) == 0
+
+
+def test_the_kernel_swap_is_gated_on_the_device():
+    pytest.importorskip("jax")
+    from colabfold.alphafold3 import attention
+
+    assert attention.can_run_here() in (True, False)
+
+
+def test_tokamax_shim_matches_the_maths_it_stands_in_for():
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    from colabfold.alphafold3 import tokamax_shim
+
+    rng = np.random.default_rng(0)
+    x = jnp.asarray(rng.normal(size=(6, 8)), jnp.float32)
+    w = jnp.asarray(rng.normal(size=(8, 2, 4)), jnp.float32)
+    # tokamax's definition, established by running the real thing
+    want = jax.nn.swish(x @ w[:, 0, :]) * (x @ w[:, 1, :])
+    got = tokamax_shim.gated_linear_unit(x, w, activation=jax.nn.swish)
+    assert float(jnp.max(jnp.abs(got - want))) < 1e-5
+
+    q = jnp.asarray(rng.normal(size=(1, 7, 4, 16)), jnp.float32)
+    k = jnp.asarray(rng.normal(size=(1, 9, 4, 16)), jnp.float32)
+    v = jnp.asarray(rng.normal(size=(1, 9, 4, 16)), jnp.float32)
+    bias = jnp.asarray(rng.normal(size=(4, 7, 9)), jnp.float32)
+    logits = jnp.einsum("...qhd,...khd->...hqk", q, k) * 0.25 + bias
+    want = jnp.einsum("...hqk,...khd->...qhd", jax.nn.softmax(logits, -1), v)
+    got = tokamax_shim.xla_attention(q, k, v, bias=bias, scale=0.25)
+    assert float(jnp.max(jnp.abs(got - want))) < 1e-5
+
+
+def test_tokamax_shim_exposes_everything_alphafold3_uses():
+    from colabfold.alphafold3 import tokamax_shim
+
+    # the whole surface: grep "tokamax\." in the alphafold3 sources
+    for name in ("dot_product_attention", "gated_linear_unit", "DotProductAttentionImplementation"):
+        assert hasattr(tokamax_shim, name)
+
+
+def test_tokamax_shim_refuses_what_it_does_not_implement():
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    from colabfold.alphafold3 import tokamax_shim
+
+    q = jnp.zeros((1, 4, 2, 8))
+    with pytest.raises(TypeError, match="does not implement"):
+        tokamax_shim.dot_product_attention(q, q, q, logits_soft_cap=30.0)
+    with pytest.raises(TypeError, match="does not implement"):
+        tokamax_shim.gated_linear_unit(jnp.zeros((2, 4)), jnp.zeros((4, 2, 3)), return_residuals=True)
+
+
+def test_rank_key_picks_the_requested_metric():
+    from colabfold.alphafold3.predict import rank_key
+
+    scores = {"plddt": [80.0, 90.0], "ptm": 0.7, "iptm": 0.4, "ranking_score": 0.6}
+    assert rank_key("auto", scores) == 0.6
+    assert rank_key("ranking_score", scores) == 0.6
+    assert rank_key("plddt", scores) == 85.0
+    assert rank_key("ptm", scores) == 0.7
+    assert rank_key("iptm", scores) == 0.4
+    assert rank_key("multimer", scores) == 0.4  # iptm when there is one
+    assert rank_key("multimer", {k: v for k, v in scores.items() if k != "iptm"}) == 0.7
+
+
+def test_af3_only_warns_about_what_it_still_cannot_do(caplog):
+    pytest.importorskip("alphafold3")
+    from colabfold.alphafold3.backend import AF3Backend
+    from colabfold.backend import RunOptions
+
+    backend = AF3Backend("openfold3")
+    # these are honoured now, so they must not be named
+    opts = RunOptions(model_type="openfold3", rank_by="ptm", stop_at_score=90,
+                      max_seq=256, save_pair_representations=True)
+    with caplog.at_level("WARNING"):
+        backend.configure(opts, max_len=100, max_num=1, num_queries=1,
+                          msa_mode="mmseqs2_uniref_env", is_complex=False, use_templates=False)
+    assert "ignores" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        backend.configure(RunOptions(model_type="openfold3", initial_guess="x.pdb"),
+                          max_len=100, max_num=1, num_queries=1,
+                          msa_mode="mmseqs2_uniref_env", is_complex=False, use_templates=False)
+    assert "--initial-guess" in caplog.text
+
+
+def test_af3_ranking_is_not_forced_to_plddt():
+    """The AlphaFold2 rule keys on the model name, which no alphafold3 model matches."""
+    from colabfold.backend import is_af3_model
+
+    for model_type in ("openfold3", "protenix2", "boltz2"):
+        assert is_af3_model(model_type)
+        assert "ptm" not in model_type and "multimer" not in model_type
